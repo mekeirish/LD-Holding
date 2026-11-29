@@ -747,6 +747,8 @@ const [modals, setModals] = useState({
   advancedOptions: false, stats: false, compilations: false, settings: false
 });
 const [clientView, setClientView] = useState(false);
+const [productOrderOverride, setProductOrderOverride] = useState({});
+const productDragRef = useRef({ justDragged: false });
 const [missingUploading, setMissingUploading] = useState({});
       const PRINTER_BLE_SERVICES = [
         '000018f0-0000-1000-8000-00805f9b34fb',
@@ -1805,6 +1807,235 @@ const handleDeleteOrder = async (orderId) => {
     console.error('Erreur handleDeleteOrder:', err);
     showToast('Erreur lors de la suppression de la commande.', 'error');
   }
+};
+const getOrderedProducts = (brand) => {
+  const products = brand.products || [];
+  const order = productOrderOverride[brand.id];
+  if (!order) return products;
+  const position = new Map(order.map((id, index) => [String(id), index]));
+  const rank = (p) => (position.has(String(p.id)) ? position.get(String(p.id)) : 1e9);
+  return products.slice().sort((a, b) => rank(a) - rank(b));
+};
+const saveProductOrder = async (brandId, orderedIds) => {
+  try {
+    await firebase.database().ref('brands').child(brandId).child('products').transaction(current => {
+      if (!Array.isArray(current)) return current;
+      const position = new Map(orderedIds.map((id, index) => [String(id), index]));
+      const rank = (p) => (position.has(String(p.id)) ? position.get(String(p.id)) : 1e9);
+      return current.slice().sort((a, b) => rank(a) - rank(b));
+    });
+  } catch (err) {
+    console.error('Erreur saveProductOrder:', err);
+    showToast("Impossible d'enregistrer l'ordre.", 'error');
+  } finally {
+    setProductOrderOverride(prev => {
+      const next = { ...prev };
+      delete next[brandId];
+      return next;
+    });
+  }
+};
+const runProductDrag = (session) => {
+  const { rowEl, brandId, pointerId, startY, onFinish } = session;
+  ReactDOM.flushSync(() => setEditingProduct(null));
+
+  const list = rowEl.parentElement;
+  const rows = Array.from(list.children).filter(el => el.hasAttribute('data-prow'));
+  const fromIndex = rows.indexOf(rowEl);
+  if (fromIndex < 0) { onFinish(); return; }
+
+  const tops = rows.map(r => r.offsetTop);
+  const heights = rows.map(r => r.offsetHeight);
+  const gap = parseFloat(getComputedStyle(rowEl).marginTop) || 0;
+  const shift = heights[fromIndex] + gap;
+  const lastIndex = rows.length - 1;
+  const minDy = tops[0] - tops[fromIndex];
+  const maxDy = tops[lastIndex] + heights[lastIndex] - tops[fromIndex] - heights[fromIndex];
+
+  let scroller = list.parentElement;
+  while (scroller && scroller !== document.body) {
+    const overflowY = getComputedStyle(scroller).overflowY;
+    if ((overflowY === 'auto' || overflowY === 'scroll') && scroller.scrollHeight > scroller.clientHeight) break;
+    scroller = scroller.parentElement;
+  }
+  const scrollsWindow = !scroller || scroller === document.body;
+  if (scrollsWindow) scroller = document.scrollingElement || document.documentElement;
+  const startScroll = scroller.scrollTop;
+
+  let lastY = startY;
+  let targetIndex = fromIndex;
+  let rafId = 0;
+  let finished = false;
+
+  triggerHaptic(25);
+  rowEl.style.position = 'relative';
+  rowEl.style.zIndex = '60';
+  rowEl.style.transition = 'box-shadow 150ms ease';
+  rowEl.style.transform = 'scale(1.02)';
+  rowEl.style.background = 'rgba(24, 43, 69, 0.97)';
+  rowEl.style.boxShadow = '0 14px 30px -10px rgba(3, 8, 18, 0.9)';
+  rowEl.style.outline = '1px solid rgba(232, 240, 79, 0.55)';
+  rowEl.style.borderRadius = '12px';
+  rowEl.style.pointerEvents = 'none';
+  rows.forEach((r, i) => {
+    if (i === fromIndex) return;
+    r.style.transition = 'transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1)';
+    r.style.willChange = 'transform';
+  });
+
+  const applyShifts = () => {
+    rows.forEach((r, i) => {
+      if (i === fromIndex) return;
+      let offset = 0;
+      if (fromIndex < targetIndex && i > fromIndex && i <= targetIndex) offset = -shift;
+      else if (fromIndex > targetIndex && i >= targetIndex && i < fromIndex) offset = shift;
+      r.style.transform = offset ? 'translateY(' + offset + 'px)' : '';
+    });
+  };
+
+  const tick = () => {
+    if (finished) return;
+    const bounds = scrollsWindow
+      ? { top: 0, bottom: window.innerHeight }
+      : scroller.getBoundingClientRect();
+    const edge = 70;
+    if (lastY < bounds.top + edge) {
+      scroller.scrollTop -= Math.min(18, (bounds.top + edge - lastY) / 4 + 2);
+    } else if (lastY > bounds.bottom - edge) {
+      scroller.scrollTop += Math.min(18, (lastY - (bounds.bottom - edge)) / 4 + 2);
+    }
+    const rawDy = (lastY - startY) + (scroller.scrollTop - startScroll);
+    const dy = Math.max(minDy, Math.min(maxDy, rawDy));
+    rowEl.style.transform = 'translateY(' + dy + 'px) scale(1.02)';
+    const center = tops[fromIndex] + heights[fromIndex] / 2 + dy;
+    let to = 0;
+    rows.forEach((r, i) => {
+      if (i === fromIndex) return;
+      const middle = tops[i] + heights[i] / 2;
+      if (i > fromIndex ? middle <= center + 1 : middle < center - 1) to++;
+    });
+    if (to !== targetIndex) {
+      targetIndex = to;
+      applyShifts();
+      triggerHaptic(8);
+    }
+    rafId = requestAnimationFrame(tick);
+  };
+
+  const resetStyles = () => {
+    rows.forEach(r => {
+      r.style.transition = '';
+      r.style.transform = '';
+      r.style.willChange = '';
+      r.style.position = '';
+      r.style.zIndex = '';
+      r.style.background = '';
+      r.style.boxShadow = '';
+      r.style.outline = '';
+      r.style.borderRadius = '';
+      r.style.pointerEvents = '';
+    });
+  };
+
+  const finish = (cancelled) => {
+    if (finished) return;
+    finished = true;
+    cancelAnimationFrame(rafId);
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onCancel);
+    productDragRef.current.justDragged = true;
+    setTimeout(() => { productDragRef.current.justDragged = false; }, 150);
+
+    if (!cancelled && targetIndex !== fromIndex) {
+      const ids = rows.map(r => r.getAttribute('data-pid'));
+      const moved = ids.splice(fromIndex, 1)[0];
+      ids.splice(targetIndex, 0, moved);
+      ReactDOM.flushSync(() => setProductOrderOverride(prev => ({ ...prev, [brandId]: ids })));
+      resetStyles();
+      triggerHaptic(15);
+      saveProductOrder(brandId, ids);
+    } else {
+      rowEl.style.transition = 'transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1), box-shadow 180ms ease';
+      rowEl.style.transform = '';
+      rowEl.style.boxShadow = '';
+      rows.forEach(r => { if (r !== rowEl) r.style.transform = ''; });
+      setTimeout(resetStyles, 200);
+    }
+    onFinish();
+  };
+
+  const onMove = (ev) => { if (ev.pointerId === pointerId) lastY = ev.clientY; };
+  const onUp = (ev) => { if (ev.pointerId === pointerId) finish(false); };
+  const onCancel = (ev) => { if (ev.pointerId === pointerId) finish(true); };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onCancel);
+  rafId = requestAnimationFrame(tick);
+};
+const startProductPress = (e, brandId, productId) => {
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  const rowEl = e.currentTarget.closest('[data-prow]');
+  if (!rowEl) return;
+  const pointerId = e.pointerId;
+  const startX = e.clientX;
+  const startY = e.clientY;
+  let timer = null;
+  let dragging = false;
+
+  // Empêche toute sélection de texte pendant l'appui long et le déplacement
+  const bodyStyle = document.body.style;
+  const savedUserSelect = bodyStyle.userSelect;
+  const savedWebkitUserSelect = bodyStyle.webkitUserSelect;
+  const savedTouchCallout = bodyStyle.webkitTouchCallout;
+  bodyStyle.userSelect = 'none';
+  bodyStyle.webkitUserSelect = 'none';
+  bodyStyle.webkitTouchCallout = 'none';
+  const clearSelection = () => {
+    const sel = window.getSelection && window.getSelection();
+    if (sel && sel.removeAllRanges) sel.removeAllRanges();
+  };
+  const blockSelect = (ev) => { ev.preventDefault(); };
+  clearSelection();
+  document.addEventListener('selectstart', blockSelect);
+  document.addEventListener('contextmenu', blockSelect);
+  document.addEventListener('selectionchange', clearSelection);
+
+  const blockScroll = (ev) => { if (dragging && ev.cancelable) ev.preventDefault(); };
+  const cleanup = () => {
+    clearTimeout(timer);
+    window.removeEventListener('pointermove', onPressMove);
+    window.removeEventListener('pointerup', onPressEnd);
+    window.removeEventListener('pointercancel', onPressEnd);
+    window.removeEventListener('touchmove', blockScroll);
+    document.removeEventListener('selectstart', blockSelect);
+    document.removeEventListener('contextmenu', blockSelect);
+    document.removeEventListener('selectionchange', clearSelection);
+    bodyStyle.userSelect = savedUserSelect;
+    bodyStyle.webkitUserSelect = savedWebkitUserSelect;
+    bodyStyle.webkitTouchCallout = savedTouchCallout;
+    clearSelection();
+  };
+  const onPressMove = (ev) => {
+    if (ev.pointerId !== pointerId || dragging) return;
+    if (Math.abs(ev.clientX - startX) > 10 || Math.abs(ev.clientY - startY) > 10) cleanup();
+  };
+  const onPressEnd = (ev) => {
+    if (ev.pointerId === pointerId && !dragging) cleanup();
+  };
+
+  window.addEventListener('pointermove', onPressMove);
+  window.addEventListener('pointerup', onPressEnd);
+  window.addEventListener('pointercancel', onPressEnd);
+  window.addEventListener('touchmove', blockScroll, { passive: false });
+  timer = setTimeout(() => {
+    dragging = true;
+    clearSelection();
+    window.removeEventListener('pointermove', onPressMove);
+    window.removeEventListener('pointerup', onPressEnd);
+    window.removeEventListener('pointercancel', onPressEnd);
+    runProductDrag({ rowEl: rowEl, brandId: brandId, pointerId: pointerId, startY: startY, onFinish: cleanup });
+  }, 380);
 };
       const getMissingImageProducts = () => {
         const list = [];
@@ -3171,13 +3402,23 @@ const renderSettingsModal = () => {
                     React.createElement("button", { onClick: deleteBrand, className: "text-sm bg-rose-500 text-white px-3 py-1 rounded-full hover:bg-rose-600 active:scale-95 transition" }, "Oui"),
                     React.createElement("button", { onClick: cancelDeleteBrand, className: "text-sm bg-gray-600 text-white px-3 py-1 rounded-full hover:bg-gray-500 active:scale-95 transition" }, "Non")
                   ),
-                  (b.products || []).map(p => React.createElement("div", { key: p.id, className: "flex items-center gap-2 mt-2" },
+                  (b.products || []).length > 1 && React.createElement("p", { className: "text-[11px] text-[#9CA3AF] pt-1" }, "Maintiens un produit appuyé pour le déplacer."),
+                  getOrderedProducts(b).map(p => React.createElement("div", { key: p.id, "data-prow": "", "data-pid": String(p.id), className: "flex items-center gap-2 mt-2" },
                     React.createElement("button", {
                       onClick: () => toggleProductVisibility(b.id, p.id),
                       className: `w-6 h-6 rounded border-2 flex items-center justify-center text-xs font-bold transition-colors ${p.hidden ? `border-[${THEME.colors.border}] bg-gray-700 text-gray-400` : `border-[${THEME.colors.primary}] bg-[${THEME.colors.primary}]/20 text-[${THEME.colors.primary}]`}`,
                       title: p.hidden ? "Masqué" : "Visible"
                     }, p.hidden ? "✖" : "✔"),
-                    React.createElement("button", { onClick: () => setEditingProduct(editingProduct?.id === p.id ? null : p), className: `flex-1 p-2 bg-[${THEME.colors.inputBg}] text-[${THEME.colors.text}] text-sm rounded-lg text-left hover:bg-[${THEME.colors.cardBg}] transition` }, p.name),
+                    React.createElement("button", {
+                      onPointerDown: (e) => startProductPress(e, b.id, p.id),
+                      onContextMenu: (e) => e.preventDefault(),
+                      onClick: () => {
+                        if (productDragRef.current.justDragged) return;
+                        setEditingProduct(editingProduct?.id === p.id ? null : p);
+                      },
+                      style: { WebkitTouchCallout: 'none', WebkitUserSelect: 'none', userSelect: 'none' },
+                      className: `flex-1 p-2 bg-[${THEME.colors.inputBg}] text-[${THEME.colors.text}] text-sm rounded-lg text-left hover:bg-[${THEME.colors.cardBg}] transition select-none`
+                    }, p.name),
                     React.createElement("button", { onClick: () => triggerConfirmDeleteProduct(b.id, p.id), className: "text-rose-400 font-medium text-sm px-2" }, "×"),
                     editingProduct?.id === p.id && React.createElement("div", { className: `p-4 mt-2 bg-[${THEME.colors.inputBg}] rounded-xl w-full space-y-2 border border-[${THEME.colors.border}]` },
                       React.createElement("label", { className: `block text-xs font-medium text-[${THEME.colors.textMuted}]` }, "Nom"),
@@ -3291,16 +3532,19 @@ const renderSettingsModal = () => {
         );
       const renderProductDetailModal = () => {
         const compilationSiblings = selectedProduct ? getCompilationSiblings(selectedProduct) : [];
+        const imageSize = compilationSiblings.length > 0
+          ? 'clamp(80px, calc(80vh - 455px), 192px)'
+          : 'clamp(80px, calc(80vh - 375px), 192px)';
         return React.createElement(Modal, { isOpen: modals.productDetail, title: "Détail du produit", onClose: () => setModals(prev => ({ ...prev, productDetail: false })) },
           selectedProduct && React.createElement(React.Fragment, null,
-            compilationSiblings.length > 0 && React.createElement("div", { className: "mb-3" },
-              React.createElement("p", { className: `text-[10px] font-medium text-[${THEME.colors.textMuted}] uppercase tracking-wider mb-2` }, "Même groupe"),
+            compilationSiblings.length > 0 && React.createElement("div", { className: "mb-2" },
+              React.createElement("p", { className: `text-[10px] font-medium text-[${THEME.colors.textMuted}] uppercase tracking-wider mb-1.5` }, "Même groupe"),
               React.createElement("div", { className: "flex gap-2 overflow-x-auto pb-1" },
                 compilationSiblings.map(sib =>
                   React.createElement("button", {
                     key: sib.id,
                     onClick: () => openProductDetail(sib, { name: sib.brandName, id: sib.brandId }),
-                    className: `w-14 h-14 flex-shrink-0 rounded-lg overflow-hidden bg-[${THEME.colors.inputBg}] border border-[${THEME.colors.border}] hover:opacity-80 active:scale-95 transition`
+                    className: `w-12 h-12 flex-shrink-0 rounded-lg overflow-hidden bg-[${THEME.colors.inputBg}] border border-[${THEME.colors.border}] hover:opacity-80 active:scale-95 transition`
                   },
                     sib.image
                       ? React.createElement("img", { src: sib.image, className: "w-full h-full object-cover", alt: sib.name })
@@ -3309,16 +3553,19 @@ const renderSettingsModal = () => {
                 )
               )
             ),
-            React.createElement("div", { className: "flex flex-col items-center mb-5" },
-              React.createElement("div", { className: `w-48 h-48 rounded-2xl overflow-hidden bg-[${THEME.colors.inputBg}] border border-[${THEME.colors.border}] mb-3` },
+            React.createElement("div", { className: "flex flex-col items-center mb-3" },
+              React.createElement("div", {
+                className: `flex-shrink-0 flex items-center justify-center rounded-2xl overflow-hidden bg-[${THEME.colors.inputBg}] border border-[${THEME.colors.border}] mb-2.5`,
+                style: { width: imageSize, height: imageSize }
+              },
                 selectedProduct.image ? React.createElement("img", { src: selectedProduct.image, className: "w-full h-full object-cover" }) : React.createElement("span", { className: `text-[${THEME.colors.textMuted}] text-xs` }, "IMAGE")
               ),
-              React.createElement("h3", { className: `text-lg font-semibold text-[${THEME.colors.primary}]` }, selectedProduct.name),
-              React.createElement("p", { className: `text-sm text-[${THEME.colors.text}]` }, "Marque : ", selectedProduct.brandName),
-              showPrices && React.createElement("p", { className: `text-sm text-[${THEME.colors.secondary}]` }, "Prix unitaire : ", selectedProduct.price, " DZD"),
-              React.createElement("p", { className: `text-sm text-[${THEME.colors.textMuted}]` }, "Contenu du pack : ", selectedProduct.qty, " unités")
+              React.createElement("h3", { className: `text-base font-semibold text-center leading-tight line-clamp-2 text-[${THEME.colors.primary}]` }, selectedProduct.name),
+              React.createElement("p", { className: `text-[13px] leading-snug mt-1 text-[${THEME.colors.text}]` }, "Marque : ", selectedProduct.brandName),
+              showPrices && React.createElement("p", { className: `text-[13px] leading-snug text-[${THEME.colors.secondary}]` }, "Prix unitaire : ", selectedProduct.price, " DZD"),
+              React.createElement("p", { className: `text-[13px] leading-snug text-[${THEME.colors.textMuted}]` }, "Contenu du pack : ", selectedProduct.qty, " unités")
             ),
-            React.createElement("div", { className: "flex items-center justify-center gap-3 mb-3" },
+            React.createElement("div", { className: "flex items-center justify-center gap-3 mb-2.5" },
               React.createElement("label", { className: `text-[${THEME.colors.text}] font-medium text-sm` }, "Nombre de packs :"),
               React.createElement("div", { className: "flex items-center gap-2" },
                 React.createElement("button", { onClick: () => updateQuantity(productQuantity - 1), className: `w-8 h-8 rounded-full bg-[${THEME.colors.inputBg}] text-[${THEME.colors.primary}] font-medium text-lg flex items-center justify-center hover:bg-[${THEME.colors.cardBg}] transition border border-[${THEME.colors.border}] active:scale-95` }, "-"),
@@ -3335,7 +3582,7 @@ const renderSettingsModal = () => {
                 React.createElement("button", { onClick: () => updateQuantity(productQuantity + 1), className: `w-8 h-8 rounded-full bg-[${THEME.colors.inputBg}] text-[${THEME.colors.primary}] font-medium text-lg flex items-center justify-center hover:bg-[${THEME.colors.cardBg}] transition border border-[${THEME.colors.border}] active:scale-95` }, "+")
               )
             ),
-            React.createElement("div", { className: "flex items-center justify-center flex-wrap gap-2 mb-5" },
+            React.createElement("div", { className: "flex items-center justify-center flex-wrap gap-2 mb-3" },
               [5, 10, 20, 30, 50].map(q =>
                 React.createElement("button", {
                   key: q,
