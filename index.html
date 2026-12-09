@@ -1141,6 +1141,97 @@ useEffect(() => {
     document.removeEventListener('visibilitychange', onVisible);
   };
 }, [isAdmin]);
+useEffect(() => {
+  const isStandalone = () =>
+    (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
+    window.navigator.standalone === true;
+  const isIos = /iphone|ipad|ipod/i.test(navigator.userAgent);
+  if (isStandalone()) return;
+
+  let deferred = null;
+  const listeners = new Set();
+  const notify = () => listeners.forEach(fn => fn());
+  const onBeforeInstall = (e) => { e.preventDefault(); deferred = e; notify(); };
+  const onInstalled = () => { deferred = null; notify(); };
+  window.addEventListener('beforeinstallprompt', onBeforeInstall);
+  window.addEventListener('appinstalled', onInstalled);
+
+  // Bannière flottante indépendante (ne touche pas au reste de l'interface)
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+
+  const InstallBanner = () => {
+    const [, refresh] = useState(0);
+    const [hidden, setHidden] = useState(() => {
+      const last = Number(localStorage.getItem('ldh_install_dismissed') || 0);
+      return Date.now() - last < 3 * 24 * 60 * 60 * 1000;
+    });
+    const [help, setHelp] = useState(false);
+    useEffect(() => {
+      const fn = () => refresh(n => n + 1);
+      listeners.add(fn);
+      return () => { listeners.delete(fn); };
+    }, []);
+
+    if (hidden || isStandalone() || (!deferred && !isIos)) return null;
+
+    const dismiss = () => {
+      localStorage.setItem('ldh_install_dismissed', String(Date.now()));
+      setHidden(true);
+    };
+    const install = async () => {
+      if (!deferred) { setHelp(h => !h); return; }
+      const promptEvent = deferred;
+      deferred = null;
+      try {
+        promptEvent.prompt();
+        const choice = await promptEvent.userChoice;
+        if (choice.outcome !== 'accepted') dismiss();
+      } catch (err) {
+        console.warn('Installation PWA:', err);
+      }
+      refresh(n => n + 1);
+    };
+
+    return React.createElement("div", {
+      className: "fixed left-0 right-0 flex justify-center px-5 pointer-events-none",
+      style: { bottom: 'calc(env(safe-area-inset-bottom, 0px) + 96px)', zIndex: 45 }
+    },
+      React.createElement("div", { className: "stagger-in w-full max-w-sm rounded-2xl p-3 pointer-events-auto bg-[#E8F04F] border border-[#0E1B2D]/10 shadow-[0_12px_32px_rgba(232,240,79,0.28),0_4px_12px_rgba(3,8,18,0.45)]" },
+        React.createElement("div", { className: "flex items-center gap-3" },
+          React.createElement("span", { className: "flex-shrink-0 w-10 h-10 rounded-xl bg-[#0E1B2D] flex items-center justify-center text-[#E8F04F] text-lg leading-none" }, "⬇\uFE0E"),
+          React.createElement("span", { className: "flex flex-col min-w-0 flex-1" },
+            React.createElement("span", { className: "text-[#0E1B2D] text-sm font-bold tracking-[-0.01em]" }, "Installer l'application"),
+            React.createElement("span", { className: "text-[11px] text-[#0E1B2D]/70 mt-0.5 truncate" }, "Plein écran, accès rapide, notifications")
+          ),
+          React.createElement("button", {
+            onClick: install,
+            className: "flex-shrink-0 px-4 py-2 rounded-full bg-[#0E1B2D] text-[#E8F04F] text-xs font-semibold shadow-[0_4px_12px_rgba(14,27,45,0.35)] active:scale-95 transition"
+          }, deferred ? "Installer" : (help ? "Fermer" : "Comment ?")),
+          React.createElement("button", {
+            onClick: dismiss,
+            "aria-label": "Masquer",
+            className: "flex-shrink-0 w-7 h-7 rounded-full text-[#0E1B2D]/60 text-base leading-none flex items-center justify-center active:scale-95 transition"
+          }, "×")
+        ),
+        help && !deferred && React.createElement("div", { className: "mt-3 pt-3 border-t border-[#0E1B2D]/15 text-[12px] text-[#0E1B2D]/75 leading-relaxed" },
+          "1. Touchez le bouton Partager ", React.createElement("span", { className: "text-[#0E1B2D] font-bold" }, "⬆\uFE0E"), " de Safari.",
+          React.createElement("br"),
+          "2. Choisissez ", React.createElement("span", { className: "text-[#0E1B2D] font-bold" }, "« Sur l'écran d'accueil »"), ", puis Ajouter."
+        )
+      )
+    );
+  };
+
+  const root = ReactDOM.createRoot(host);
+  root.render(React.createElement(InstallBanner));
+  return () => {
+    window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+    window.removeEventListener('appinstalled', onInstalled);
+    root.unmount();
+    if (host.parentNode) host.parentNode.removeChild(host);
+  };
+}, []);
 const notifyNewOrder = (orderId) => {
   fetch(`${PUSH_WORKER_URL}/new-order`, {
     method: 'POST',
